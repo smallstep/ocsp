@@ -828,6 +828,12 @@ func CreateRequest(cert, issuer *x509.Certificate, opts *RequestOptions) ([]byte
 // If template.IssuerHash is not set, SHA1 will be used.
 //
 // The ProducedAt date is automatically set to the current date, to the nearest minute.
+//
+// The response is signed with template.SignatureAlgorithm. If it is not set,
+// the default signature algorithm for the key of priv is used. RSA, ECDSA and
+// Ed25519 keys are supported, and with Go 1.27 or later, ML-DSA keys too.
+// Ed25519 and ML-DSA are not pre-hashed: priv.Sign gets the to-be-signed bytes
+// themselves, not a hash of them, with crypto.Hash(0) as the options.
 func CreateResponse(issuer, responderCert *x509.Certificate, template Response, priv crypto.Signer) ([]byte, error) {
 	var publicKeyInfo struct {
 		Algorithm pkix.AlgorithmIdentifier
