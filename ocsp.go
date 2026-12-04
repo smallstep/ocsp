@@ -159,6 +159,9 @@ var (
 	oidSignatureECDSAWithSHA384 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}
 	oidSignatureECDSAWithSHA512 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
 	oidSignatureEd25519         = asn1.ObjectIdentifier{1, 3, 101, 112}
+	oidSignatureMLDSA44         = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17}
+	oidSignatureMLDSA65         = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
+	oidSignatureMLDSA87         = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}
 )
 
 var (
@@ -177,15 +180,21 @@ var hashOIDs = map[crypto.Hash]asn1.ObjectIdentifier{
 	crypto.SHA512: oidSHA512,
 }
 
-// TODO(rlb): This is also from crypto/x509, so same comment as AGL's below
-var signatureAlgorithmDetails = []struct {
+type signatureAlgorithmDetail struct {
 	algo       x509.SignatureAlgorithm
 	oid        asn1.ObjectIdentifier
 	params     asn1.RawValue
 	pubKeyAlgo x509.PublicKeyAlgorithm
 	hash       crypto.Hash
 	isRSAPSS   bool
-}{
+}
+
+// signatureAlgorithmDetails are the signature algorithms of the package. The
+// ML-DSA ones are only available on Go 1.27 and later.
+var signatureAlgorithmDetails = append(baseSignatureAlgorithmDetails, mldsaSignatureAlgorithmDetails...)
+
+// TODO(rlb): This is also from crypto/x509, so same comment as AGL's below
+var baseSignatureAlgorithmDetails = []signatureAlgorithmDetail{
 	{x509.MD2WithRSA, oidSignatureMD2WithRSA, asn1.NullRawValue, x509.RSA, crypto.Hash(0) /* no value for MD2 */, false},
 	{x509.MD5WithRSA, oidSignatureMD5WithRSA, asn1.NullRawValue, x509.RSA, crypto.MD5, false},
 	{x509.SHA1WithRSA, oidSignatureSHA1WithRSA, asn1.NullRawValue, x509.RSA, crypto.SHA1, false},
@@ -265,7 +274,9 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 		sigAlgo.Algorithm = oidSignatureEd25519
 
 	default:
-		err = errors.New("x509: only RSA, ECDSA and Ed25519 keys supported")
+		// ML-DSA keys are only available on Go 1.27 and later.
+		pubType, sigAlgo.Algorithm, err = signingParamsForMLDSAPublicKey(pub)
+		signerOpts = crypto.Hash(0) // no pre-hashing
 	}
 
 	if err != nil {
@@ -285,11 +296,18 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 			return
 		}
 		// An algorithm without a hash function is for a key that signs the
-		// message itself, like Ed25519. A key that signs a hash cannot use
-		// it. That includes MD2WithRSA, because crypto.Hash has no MD2. Here
-		// signerOpts is still the default for the key.
+		// message itself, like Ed25519 and ML-DSA. A key that signs a hash
+		// cannot use it. That includes MD2WithRSA, because crypto.Hash has no
+		// MD2. Here signerOpts is still the default for the key.
 		if details.hash == crypto.Hash(0) && signerOpts.HashFunc() != crypto.Hash(0) {
 			err = errors.New("x509: cannot sign with hash function requested")
+			return
+		}
+		// Each ML-DSA parameter set has its own signature algorithm, and an
+		// ML-DSA key can only use the one of its parameter set. Here
+		// sigAlgo is still the default for the key.
+		if details.hash == crypto.Hash(0) && !details.oid.Equal(sigAlgo.Algorithm) {
+			err = errors.New("x509: requested SignatureAlgorithm does not match ML-DSA parameters")
 			return
 		}
 		if details.isRSAPSS {
@@ -314,9 +332,14 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 // TODO(agl): this is taken from crypto/x509 and so should probably be exported
 // from crypto/x509 or crypto/x509/pkix.
 func getSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) x509.SignatureAlgorithm {
-	if ai.Algorithm.Equal(oidSignatureEd25519) {
+	if ai.Algorithm.Equal(oidSignatureEd25519) ||
+		ai.Algorithm.Equal(oidSignatureMLDSA44) ||
+		ai.Algorithm.Equal(oidSignatureMLDSA65) ||
+		ai.Algorithm.Equal(oidSignatureMLDSA87) {
 		// RFC 8410, Section 3
 		// > For all of the OIDs, the parameters MUST be absent.
+		// RFC 9881, Section 2
+		// > The contents of the parameters component for each algorithm MUST be absent.
 		if len(ai.Parameters.FullBytes) != 0 {
 			return x509.UnknownSignatureAlgorithm
 		}

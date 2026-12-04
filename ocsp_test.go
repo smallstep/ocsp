@@ -655,42 +655,57 @@ func TestOCSPResponseEd25519(t *testing.T) {
 	})
 }
 
-func TestSigningParamsForPublicKeyErrors(t *testing.T) {
+// signingParamsErrorTest is a public key and a requested signature algorithm
+// that signingParamsForPublicKey must reject with the wanted error.
+type signingParamsErrorTest struct {
+	name               string
+	publicKey          crypto.PublicKey
+	signatureAlgorithm x509.SignatureAlgorithm
+	want               string
+}
+
+func testSigningParamsForPublicKeyErrors(t *testing.T, testCases []signingParamsErrorTest) {
+	t.Helper()
+
+	for _, tc := range testCases {
+		_, _, err := signingParamsForPublicKey(tc.publicKey, tc.signatureAlgorithm)
+		if err == nil {
+			t.Errorf("%s: signingParamsForPublicKey didn't fail", tc.name)
+			continue
+		}
+		if err.Error() != tc.want {
+			t.Errorf("%s: got error %q, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func mustResponderPrivateKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+
 	responderPrivateKeyDER, _ := hex.DecodeString(responderPrivateKeyHex)
-	rsaKey, err := x509.ParsePKCS1PrivateKey(responderPrivateKeyDER)
+	responderPrivateKey, err := x509.ParsePKCS1PrivateKey(responderPrivateKeyDER)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return responderPrivateKey
+}
+
+func TestSigningParamsForPublicKeyErrors(t *testing.T) {
+	rsaPublicKey := mustResponderPrivateKey(t).Public()
 
 	ed25519PublicKey, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	testCases := []struct {
-		name               string
-		publicKey          crypto.PublicKey
-		signatureAlgorithm x509.SignatureAlgorithm
-		want               string
-	}{
-		{"RSA key+x509.MD2WithRSA", rsaKey.Public(), x509.MD2WithRSA, "x509: cannot sign with hash function requested"},
-		{"RSA key+x509.PureEd25519", rsaKey.Public(), x509.PureEd25519, "x509: requested SignatureAlgorithm does not match private key type"},
+	testSigningParamsForPublicKeyErrors(t, []signingParamsErrorTest{
+		{"RSA key+x509.MD2WithRSA", rsaPublicKey, x509.MD2WithRSA, "x509: cannot sign with hash function requested"},
+		{"RSA key+x509.PureEd25519", rsaPublicKey, x509.PureEd25519, "x509: requested SignatureAlgorithm does not match private key type"},
+		{"Ed25519 key+x509.MD2WithRSA", ed25519PublicKey, x509.MD2WithRSA, "x509: requested SignatureAlgorithm does not match private key type"},
 		{"Ed25519 key+x509.SHA256WithRSA", ed25519PublicKey, x509.SHA256WithRSA, "x509: requested SignatureAlgorithm does not match private key type"},
 		{"Ed25519 key+x509.ECDSAWithSHA256", ed25519PublicKey, x509.ECDSAWithSHA256, "x509: requested SignatureAlgorithm does not match private key type"},
-		{"Ed25519 key+unknown", ed25519PublicKey, x509.SignatureAlgorithm(-1), "x509: unknown SignatureAlgorithm"},
-		{"unsupported key", struct{}{}, 0, "x509: only RSA, ECDSA and Ed25519 keys supported"},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := signingParamsForPublicKey(tc.publicKey, tc.signatureAlgorithm)
-			if err == nil {
-				t.Fatal("signingParamsForPublicKey didn't fail")
-			}
-			if err.Error() != tc.want {
-				t.Errorf("err: got %q, want %q", err, tc.want)
-			}
-		})
-	}
+		{"Ed25519 key+unknown algorithm", ed25519PublicKey, x509.SignatureAlgorithm(-1), "x509: unknown SignatureAlgorithm"},
+	})
 }
 
 // testSignatureAlgorithmFromAI checks that an AlgorithmIdentifier with oid and
