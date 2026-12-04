@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -157,6 +158,7 @@ var (
 	oidSignatureECDSAWithSHA256 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
 	oidSignatureECDSAWithSHA384 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}
 	oidSignatureECDSAWithSHA512 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
+	oidSignatureEd25519         = asn1.ObjectIdentifier{1, 3, 101, 112}
 )
 
 var (
@@ -199,6 +201,7 @@ var signatureAlgorithmDetails = []struct {
 	{x509.ECDSAWithSHA256, oidSignatureECDSAWithSHA256, emptyRawValue, x509.ECDSA, crypto.SHA256, false},
 	{x509.ECDSAWithSHA384, oidSignatureECDSAWithSHA384, emptyRawValue, x509.ECDSA, crypto.SHA384, false},
 	{x509.ECDSAWithSHA512, oidSignatureECDSAWithSHA512, emptyRawValue, x509.ECDSA, crypto.SHA512, false},
+	{x509.PureEd25519, oidSignatureEd25519, emptyRawValue, x509.Ed25519, crypto.Hash(0) /* no pre-hashing */, false},
 }
 
 var emptyRawValue = asn1.RawValue{}
@@ -256,8 +259,13 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 			err = errors.New("x509: unknown elliptic curve")
 		}
 
+	case ed25519.PublicKey:
+		pubType = x509.Ed25519
+		signerOpts = crypto.Hash(0) // no pre-hashing
+		sigAlgo.Algorithm = oidSignatureEd25519
+
 	default:
-		err = errors.New("x509: only RSA and ECDSA keys supported")
+		err = errors.New("x509: only RSA, ECDSA and Ed25519 keys supported")
 	}
 
 	if err != nil {
@@ -276,7 +284,11 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 			err = errors.New("x509: requested SignatureAlgorithm does not match private key type")
 			return
 		}
-		if details.hash == crypto.Hash(0) {
+		// An algorithm without a hash function is for a key that signs the
+		// message itself, like Ed25519. A key that signs a hash cannot use
+		// it. That includes MD2WithRSA, because crypto.Hash has no MD2. Here
+		// signerOpts is still the default for the key.
+		if details.hash == crypto.Hash(0) && signerOpts.HashFunc() != crypto.Hash(0) {
 			err = errors.New("x509: cannot sign with hash function requested")
 			return
 		}
@@ -302,6 +314,14 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 // TODO(agl): this is taken from crypto/x509 and so should probably be exported
 // from crypto/x509 or crypto/x509/pkix.
 func getSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) x509.SignatureAlgorithm {
+	if ai.Algorithm.Equal(oidSignatureEd25519) {
+		// RFC 8410, Section 3
+		// > For all of the OIDs, the parameters MUST be absent.
+		if len(ai.Parameters.FullBytes) != 0 {
+			return x509.UnknownSignatureAlgorithm
+		}
+	}
+
 	if !ai.Algorithm.Equal(oidSignatureRSAPSS) {
 		for _, details := range signatureAlgorithmDetails {
 			if ai.Algorithm.Equal(details.oid) {
@@ -864,9 +884,15 @@ func CreateResponse(issuer, responderCert *x509.Certificate, template Response, 
 		return nil, err
 	}
 
-	responseHash := signerOpts.HashFunc().New()
-	responseHash.Write(tbsResponseDataDER)
-	signature, err := priv.Sign(rand.Reader, responseHash.Sum(nil), signerOpts)
+	// An algorithm without a hash function signs the to-be-signed bytes
+	// themselves. Every other algorithm signs a hash of them.
+	signed := tbsResponseDataDER
+	if hashFunc := signerOpts.HashFunc(); hashFunc != crypto.Hash(0) {
+		responseHash := hashFunc.New()
+		responseHash.Write(tbsResponseDataDER)
+		signed = responseHash.Sum(nil)
+	}
+	signature, err := priv.Sign(rand.Reader, signed, signerOpts)
 	if err != nil {
 		return nil, err
 	}
