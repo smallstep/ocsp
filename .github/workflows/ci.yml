@@ -24,6 +24,6 @@ jobs:
       security-events: write
     uses: smallstep/workflows/.github/workflows/goCI.yml@main
     with:
-      run-test: false
+      run-codecov: false
       run-build: false
       run-codeql: true
