@@ -5,6 +5,7 @@ package ocsp
 import (
 	"crypto"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
@@ -25,8 +26,15 @@ var mldsaTestCases = []struct {
 	{"x509.MLDSA87", mldsa.MLDSA87(), oidSignatureMLDSA87, x509.MLDSA87},
 }
 
+// mustMLDSAKey generates an ML-DSA key. It skips the test when the program is
+// built with the FIPS 140-3 Go Cryptographic Module v1.0.0 (GOFIPS140=v1.0.0),
+// which has no ML-DSA.
 func mustMLDSAKey(t *testing.T, params mldsa.Parameters) *mldsa.PrivateKey {
 	t.Helper()
+
+	if fips140.Version() == "v1.0.0" {
+		t.Skip("ML-DSA unavailable with Go Cryptographic Module v1.0.0")
+	}
 
 	key, err := mldsa.GenerateKey(params)
 	if err != nil {
