@@ -7,6 +7,7 @@ package ocsp
 import (
 	"bytes"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -16,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"reflect"
 	"testing"
@@ -471,6 +473,271 @@ func TestOCSPDecodeMultiResponseWithoutMatchingCert(t *testing.T) {
 	if !errors.Is(err, want) {
 		t.Errorf("err: got %q, want %q", err, want)
 	}
+}
+
+// opaqueSigner is a crypto.Signer that is not one of the private key types of
+// the standard library, like a signer backed by a KMS. It records what it was
+// asked to sign.
+type opaqueSigner struct {
+	signer  crypto.Signer
+	message []byte
+	opts    crypto.SignerOpts
+}
+
+func (s *opaqueSigner) Public() crypto.PublicKey {
+	return s.signer.Public()
+}
+
+func (s *opaqueSigner) Sign(r io.Reader, message []byte, opts crypto.SignerOpts) ([]byte, error) {
+	s.message, s.opts = message, opts
+	return s.signer.Sign(r, message, opts)
+}
+
+// mustCertificate returns a certificate for pub signed by parentKey. With a nil
+// parent it returns a self-signed CA certificate, otherwise the certificate of
+// a delegated OCSP responder.
+func mustCertificate(t *testing.T, commonName string, pub crypto.PublicKey, parent *x509.Certificate, parentKey crypto.Signer) *x509.Certificate {
+	t.Helper()
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageOCSPSigning},
+	}
+	if parent == nil {
+		template.KeyUsage = x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature
+		template.ExtKeyUsage = nil
+		template.BasicConstraintsValid = true
+		template.IsCA = true
+		parent = template
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, pub, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+// testResponseRoundTrip creates, parses and verifies OCSP responses signed with
+// keys that sign the to-be-signed bytes themselves instead of a hash of them.
+// The keys come from newKey. The responses ask for the requested signature
+// algorithm, and they must be signed with the wanted one.
+func testResponseRoundTrip(t *testing.T, newKey func(t *testing.T) crypto.Signer, requested, want x509.SignatureAlgorithm) {
+	t.Helper()
+
+	issuerKey := newKey(t)
+	issuer := mustCertificate(t, "Test Issuer", issuerKey.Public(), nil, issuerKey)
+
+	otherKey := newKey(t)
+	other := mustCertificate(t, "Test Other Issuer", otherKey.Public(), nil, otherKey)
+
+	thisUpdate := time.Now().Truncate(time.Second).UTC()
+	template := Response{
+		Status:             Good,
+		SerialNumber:       big.NewInt(1234),
+		ThisUpdate:         thisUpdate,
+		NextUpdate:         thisUpdate.Add(time.Hour),
+		IssuerHash:         crypto.SHA256,
+		SignatureAlgorithm: requested,
+	}
+
+	// A response signed by the issuer, without an embedded certificate.
+	signer := &opaqueSigner{signer: issuerKey}
+	responseBytes, err := CreateResponse(issuer, issuer, template, signer)
+	if err != nil {
+		t.Fatalf("CreateResponse failed: %s", err)
+	}
+
+	resp, err := ParseResponse(responseBytes, issuer)
+	if err != nil {
+		t.Fatalf("ParseResponse failed: %s", err)
+	}
+
+	if resp.SignatureAlgorithm != want {
+		t.Errorf("resp.SignatureAlgorithm: got %v, want %v", resp.SignatureAlgorithm, want)
+	}
+
+	if resp.Certificate != nil {
+		t.Errorf("resp.Certificate: got %v, want nil", resp.Certificate.Subject)
+	}
+
+	if resp.Status != template.Status {
+		t.Errorf("resp.Status: got %d, want %d", resp.Status, template.Status)
+	}
+
+	if resp.SerialNumber.Cmp(template.SerialNumber) != 0 {
+		t.Errorf("resp.SerialNumber: got %x, want %x", resp.SerialNumber, template.SerialNumber)
+	}
+
+	if !resp.ThisUpdate.Equal(template.ThisUpdate) {
+		t.Errorf("resp.ThisUpdate: got %v, want %v", resp.ThisUpdate, template.ThisUpdate)
+	}
+
+	if signer.opts == nil || signer.opts.HashFunc() != crypto.Hash(0) {
+		t.Errorf("signer options: got %v, want crypto.Hash(0)", signer.opts)
+	}
+
+	if !bytes.Equal(signer.message, resp.TBSResponseData) {
+		t.Errorf("signed message: got %x, want the to-be-signed bytes %x", signer.message, resp.TBSResponseData)
+	}
+
+	if err := resp.CheckSignatureFrom(issuer); err != nil {
+		t.Errorf("CheckSignatureFrom failed: %s", err)
+	}
+
+	if err := resp.CheckSignatureFrom(other); err == nil {
+		t.Error("CheckSignatureFrom didn't fail with another issuer")
+	}
+
+	if _, err := ParseResponse(responseBytes, other); err == nil {
+		t.Error("ParseResponse didn't fail with another issuer")
+	}
+
+	// The response ends with the signature.
+	modifiedBytes := append([]byte{}, responseBytes...)
+	modifiedBytes[len(modifiedBytes)-1] ^= 0xff
+	if _, err := ParseResponse(modifiedBytes, issuer); err == nil {
+		t.Error("ParseResponse didn't fail with a modified signature")
+	}
+
+	// A response signed by a delegated responder, with its certificate.
+	responderKey := newKey(t)
+	responder := mustCertificate(t, "Test Responder", responderKey.Public(), issuer, issuerKey)
+	template.Certificate = responder
+
+	responseBytes, err = CreateResponse(issuer, responder, template, responderKey)
+	if err != nil {
+		t.Fatalf("CreateResponse failed with a delegated responder: %s", err)
+	}
+
+	resp, err = ParseResponse(responseBytes, issuer)
+	if err != nil {
+		t.Fatalf("ParseResponse failed with a delegated responder: %s", err)
+	}
+
+	if resp.SignatureAlgorithm != want {
+		t.Errorf("resp.SignatureAlgorithm: got %v, want %v", resp.SignatureAlgorithm, want)
+	}
+
+	if resp.Certificate == nil || !resp.Certificate.Equal(responder) {
+		t.Error("resp.Certificate: got another certificate, want the certificate of the responder")
+	}
+
+	if _, err := ParseResponse(responseBytes, other); err == nil {
+		t.Error("ParseResponse didn't fail with another issuer and a delegated responder")
+	}
+}
+
+func TestOCSPResponseEd25519(t *testing.T) {
+	newKey := func(t *testing.T) crypto.Signer {
+		t.Helper()
+
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+
+	t.Run("Zero value", func(t *testing.T) {
+		testResponseRoundTrip(t, newKey, 0, x509.PureEd25519)
+	})
+	t.Run("x509.PureEd25519", func(t *testing.T) {
+		testResponseRoundTrip(t, newKey, x509.PureEd25519, x509.PureEd25519)
+	})
+}
+
+// signingParamsErrorTest is a public key and a requested signature algorithm
+// that signingParamsForPublicKey must reject with the wanted error.
+type signingParamsErrorTest struct {
+	name               string
+	publicKey          crypto.PublicKey
+	signatureAlgorithm x509.SignatureAlgorithm
+	want               string
+}
+
+func testSigningParamsForPublicKeyErrors(t *testing.T, testCases []signingParamsErrorTest) {
+	t.Helper()
+
+	for _, tc := range testCases {
+		_, _, err := signingParamsForPublicKey(tc.publicKey, tc.signatureAlgorithm)
+		if err == nil {
+			t.Errorf("%s: signingParamsForPublicKey didn't fail", tc.name)
+			continue
+		}
+		if err.Error() != tc.want {
+			t.Errorf("%s: got error %q, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func mustResponderPrivateKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+
+	responderPrivateKeyDER, _ := hex.DecodeString(responderPrivateKeyHex)
+	responderPrivateKey, err := x509.ParsePKCS1PrivateKey(responderPrivateKeyDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return responderPrivateKey
+}
+
+func TestSigningParamsForPublicKeyErrors(t *testing.T) {
+	rsaPublicKey := mustResponderPrivateKey(t).Public()
+
+	ed25519PublicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	testSigningParamsForPublicKeyErrors(t, []signingParamsErrorTest{
+		{"RSA key+x509.MD2WithRSA", rsaPublicKey, x509.MD2WithRSA, "x509: cannot sign with hash function requested"},
+		{"RSA key+x509.PureEd25519", rsaPublicKey, x509.PureEd25519, "x509: requested SignatureAlgorithm does not match private key type"},
+		{"Ed25519 key+x509.MD2WithRSA", ed25519PublicKey, x509.MD2WithRSA, "x509: requested SignatureAlgorithm does not match private key type"},
+		{"Ed25519 key+x509.SHA256WithRSA", ed25519PublicKey, x509.SHA256WithRSA, "x509: requested SignatureAlgorithm does not match private key type"},
+		{"Ed25519 key+x509.ECDSAWithSHA256", ed25519PublicKey, x509.ECDSAWithSHA256, "x509: requested SignatureAlgorithm does not match private key type"},
+		{"Ed25519 key+unknown algorithm", ed25519PublicKey, x509.SignatureAlgorithm(-1), "x509: unknown SignatureAlgorithm"},
+	})
+}
+
+// testSignatureAlgorithmFromAI checks that an AlgorithmIdentifier with oid and
+// without parameters is the wanted signature algorithm, and that it is unknown
+// with parameters, which must be absent for algorithms like Ed25519.
+func testSignatureAlgorithmFromAI(t *testing.T, oid asn1.ObjectIdentifier, want x509.SignatureAlgorithm) {
+	t.Helper()
+
+	for _, tc := range []struct {
+		name       string
+		parameters asn1.RawValue
+		want       x509.SignatureAlgorithm
+	}{
+		{"absent parameters", asn1.RawValue{}, want},
+		{"NULL parameters", asn1.NullRawValue, x509.UnknownSignatureAlgorithm},
+	} {
+		der, err := asn1.Marshal(pkix.AlgorithmIdentifier{Algorithm: oid, Parameters: tc.parameters})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ai pkix.AlgorithmIdentifier
+		if _, err := asn1.Unmarshal(der, &ai); err != nil {
+			t.Fatal(err)
+		}
+		if got := getSignatureAlgorithmFromAI(ai); got != tc.want {
+			t.Errorf("getSignatureAlgorithmFromAI with %s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestGetSignatureAlgorithmFromAIEd25519(t *testing.T) {
+	testSignatureAlgorithmFromAI(t, oidSignatureEd25519, x509.PureEd25519)
 }
 
 // This OCSP response was taken from GTS's public OCSP responder.

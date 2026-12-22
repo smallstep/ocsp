@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -157,6 +158,10 @@ var (
 	oidSignatureECDSAWithSHA256 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
 	oidSignatureECDSAWithSHA384 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}
 	oidSignatureECDSAWithSHA512 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
+	oidSignatureEd25519         = asn1.ObjectIdentifier{1, 3, 101, 112}
+	oidSignatureMLDSA44         = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17}
+	oidSignatureMLDSA65         = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
+	oidSignatureMLDSA87         = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}
 )
 
 var (
@@ -175,15 +180,21 @@ var hashOIDs = map[crypto.Hash]asn1.ObjectIdentifier{
 	crypto.SHA512: oidSHA512,
 }
 
-// TODO(rlb): This is also from crypto/x509, so same comment as AGL's below
-var signatureAlgorithmDetails = []struct {
+type signatureAlgorithmDetail struct {
 	algo       x509.SignatureAlgorithm
 	oid        asn1.ObjectIdentifier
 	params     asn1.RawValue
 	pubKeyAlgo x509.PublicKeyAlgorithm
 	hash       crypto.Hash
 	isRSAPSS   bool
-}{
+}
+
+// signatureAlgorithmDetails are the signature algorithms of the package. The
+// ML-DSA ones are only available on Go 1.27 and later.
+var signatureAlgorithmDetails = append(baseSignatureAlgorithmDetails, mldsaSignatureAlgorithmDetails...)
+
+// TODO(rlb): This is also from crypto/x509, so same comment as AGL's below
+var baseSignatureAlgorithmDetails = []signatureAlgorithmDetail{
 	{x509.MD2WithRSA, oidSignatureMD2WithRSA, asn1.NullRawValue, x509.RSA, crypto.Hash(0) /* no value for MD2 */, false},
 	{x509.MD5WithRSA, oidSignatureMD5WithRSA, asn1.NullRawValue, x509.RSA, crypto.MD5, false},
 	{x509.SHA1WithRSA, oidSignatureSHA1WithRSA, asn1.NullRawValue, x509.RSA, crypto.SHA1, false},
@@ -199,6 +210,7 @@ var signatureAlgorithmDetails = []struct {
 	{x509.ECDSAWithSHA256, oidSignatureECDSAWithSHA256, emptyRawValue, x509.ECDSA, crypto.SHA256, false},
 	{x509.ECDSAWithSHA384, oidSignatureECDSAWithSHA384, emptyRawValue, x509.ECDSA, crypto.SHA384, false},
 	{x509.ECDSAWithSHA512, oidSignatureECDSAWithSHA512, emptyRawValue, x509.ECDSA, crypto.SHA512, false},
+	{x509.PureEd25519, oidSignatureEd25519, emptyRawValue, x509.Ed25519, crypto.Hash(0) /* no pre-hashing */, false},
 }
 
 var emptyRawValue = asn1.RawValue{}
@@ -256,8 +268,15 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 			err = errors.New("x509: unknown elliptic curve")
 		}
 
+	case ed25519.PublicKey:
+		pubType = x509.Ed25519
+		signerOpts = crypto.Hash(0) // no pre-hashing
+		sigAlgo.Algorithm = oidSignatureEd25519
+
 	default:
-		err = errors.New("x509: only RSA and ECDSA keys supported")
+		// ML-DSA keys are only available on Go 1.27 and later.
+		pubType, sigAlgo.Algorithm, err = signingParamsForMLDSAPublicKey(pub)
+		signerOpts = crypto.Hash(0) // no pre-hashing
 	}
 
 	if err != nil {
@@ -276,8 +295,19 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 			err = errors.New("x509: requested SignatureAlgorithm does not match private key type")
 			return
 		}
-		if details.hash == crypto.Hash(0) {
+		// An algorithm without a hash function is for a key that signs the
+		// message itself, like Ed25519 and ML-DSA. A key that signs a hash
+		// cannot use it. That includes MD2WithRSA, because crypto.Hash has no
+		// MD2. Here signerOpts is still the default for the key.
+		if details.hash == crypto.Hash(0) && signerOpts.HashFunc() != crypto.Hash(0) {
 			err = errors.New("x509: cannot sign with hash function requested")
+			return
+		}
+		// Each ML-DSA parameter set has its own signature algorithm, and an
+		// ML-DSA key can only use the one of its parameter set. Here
+		// sigAlgo is still the default for the key.
+		if details.hash == crypto.Hash(0) && !details.oid.Equal(sigAlgo.Algorithm) {
+			err = errors.New("x509: requested SignatureAlgorithm does not match ML-DSA parameters")
 			return
 		}
 		if details.isRSAPSS {
@@ -302,6 +332,19 @@ func signingParamsForPublicKey(pub interface{}, requestedSigAlgo x509.SignatureA
 // TODO(agl): this is taken from crypto/x509 and so should probably be exported
 // from crypto/x509 or crypto/x509/pkix.
 func getSignatureAlgorithmFromAI(ai pkix.AlgorithmIdentifier) x509.SignatureAlgorithm {
+	if ai.Algorithm.Equal(oidSignatureEd25519) ||
+		ai.Algorithm.Equal(oidSignatureMLDSA44) ||
+		ai.Algorithm.Equal(oidSignatureMLDSA65) ||
+		ai.Algorithm.Equal(oidSignatureMLDSA87) {
+		// RFC 8410, Section 3
+		// > For all of the OIDs, the parameters MUST be absent.
+		// RFC 9881, Section 2
+		// > The contents of the parameters component for each algorithm MUST be absent.
+		if len(ai.Parameters.FullBytes) != 0 {
+			return x509.UnknownSignatureAlgorithm
+		}
+	}
+
 	if !ai.Algorithm.Equal(oidSignatureRSAPSS) {
 		for _, details := range signatureAlgorithmDetails {
 			if ai.Algorithm.Equal(details.oid) {
@@ -785,6 +828,12 @@ func CreateRequest(cert, issuer *x509.Certificate, opts *RequestOptions) ([]byte
 // If template.IssuerHash is not set, SHA1 will be used.
 //
 // The ProducedAt date is automatically set to the current date, to the nearest minute.
+//
+// The response is signed with template.SignatureAlgorithm. If it is not set,
+// the default signature algorithm for the key of priv is used. RSA, ECDSA and
+// Ed25519 keys are supported, and with Go 1.27 or later, ML-DSA keys too.
+// Ed25519 and ML-DSA are not pre-hashed: priv.Sign gets the to-be-signed bytes
+// themselves, not a hash of them, with crypto.Hash(0) as the options.
 func CreateResponse(issuer, responderCert *x509.Certificate, template Response, priv crypto.Signer) ([]byte, error) {
 	var publicKeyInfo struct {
 		Algorithm pkix.AlgorithmIdentifier
@@ -864,9 +913,15 @@ func CreateResponse(issuer, responderCert *x509.Certificate, template Response, 
 		return nil, err
 	}
 
-	responseHash := signerOpts.HashFunc().New()
-	responseHash.Write(tbsResponseDataDER)
-	signature, err := priv.Sign(rand.Reader, responseHash.Sum(nil), signerOpts)
+	// An algorithm without a hash function signs the to-be-signed bytes
+	// themselves. Every other algorithm signs a hash of them.
+	signed := tbsResponseDataDER
+	if hashFunc := signerOpts.HashFunc(); hashFunc != crypto.Hash(0) {
+		responseHash := hashFunc.New()
+		responseHash.Write(tbsResponseDataDER)
+		signed = responseHash.Sum(nil)
+	}
+	signature, err := priv.Sign(rand.Reader, signed, signerOpts)
 	if err != nil {
 		return nil, err
 	}
