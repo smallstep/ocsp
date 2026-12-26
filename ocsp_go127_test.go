@@ -15,15 +15,17 @@ import (
 	"time"
 )
 
+// The OIDs are written out here, instead of using the constants of the package,
+// so that the tests fail if a constant is wrong.
 var mldsaTestCases = []struct {
 	name               string
 	params             mldsa.Parameters
 	oid                asn1.ObjectIdentifier
 	signatureAlgorithm x509.SignatureAlgorithm
 }{
-	{"x509.MLDSA44", mldsa.MLDSA44(), oidSignatureMLDSA44, x509.MLDSA44},
-	{"x509.MLDSA65", mldsa.MLDSA65(), oidSignatureMLDSA65, x509.MLDSA65},
-	{"x509.MLDSA87", mldsa.MLDSA87(), oidSignatureMLDSA87, x509.MLDSA87},
+	{"x509.MLDSA44", mldsa.MLDSA44(), asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17}, x509.MLDSA44},
+	{"x509.MLDSA65", mldsa.MLDSA65(), asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}, x509.MLDSA65},
+	{"x509.MLDSA87", mldsa.MLDSA87(), asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}, x509.MLDSA87},
 }
 
 // mustMLDSAKey generates an ML-DSA key. It skips the test when the program is

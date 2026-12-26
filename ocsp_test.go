@@ -862,7 +862,9 @@ func testSignatureAlgorithmFromAI(t *testing.T, oid asn1.ObjectIdentifier, want 
 }
 
 func TestGetSignatureAlgorithmFromAIEd25519(t *testing.T) {
-	testSignatureAlgorithmFromAI(t, oidSignatureEd25519, x509.PureEd25519)
+	// The OID is written out here, instead of using the constant of the package,
+	// so that the test fails if the constant is wrong.
+	testSignatureAlgorithmFromAI(t, asn1.ObjectIdentifier{1, 3, 101, 112}, x509.PureEd25519)
 }
 
 // This OCSP response was taken from GTS's public OCSP responder.
