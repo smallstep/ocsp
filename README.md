@@ -46,9 +46,13 @@ Module v1.0.0. That is the module `GOFIPS140=v1.0.0` selects, and in Go 1.27
   `mldsa.NewPublicKey`, `x509.ParsePKCS8PrivateKey` and
   `x509.ParsePKIXPublicKey` return an error, and an ML-DSA certificate parses
   with an unknown public key algorithm.
-* `ParseResponse` with an issuer fails on an ML-DSA signature with
+* `ParseResponse` fails on an ML-DSA signature if the response embeds the
+  certificate of the responder, with or without an issuer. The error is
+  `bad signature on embedded certificate: x509: cannot verify signature: algorithm unimplemented`.
+* If the response has no embedded certificate, `ParseResponse` with an issuer
+  fails with
   `bad OCSP signature: x509: cannot verify signature: algorithm unimplemented`.
-* `ParseResponse` without an issuer still parses the response and reports its
-  signature algorithm.
+  Without an issuer it still parses the response and reports its signature
+  algorithm.
 
 ML-DSA works without a frozen module and with module v1.26.0.

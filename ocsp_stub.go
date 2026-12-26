@@ -10,8 +10,10 @@ import (
 
 // mldsaSignatureAlgorithmDetails is empty on Go toolchains older than 1.27,
 // where the standard library does not define the ML-DSA signature algorithms.
-// An OCSP response signed with ML-DSA parses with an unknown signature
-// algorithm, and its signature cannot be verified.
+// The signature of an OCSP response signed with ML-DSA cannot be verified, so
+// ParseResponse fails if it is called with an issuer or if the response has an
+// embedded certificate. Otherwise the response parses with an unknown signature
+// algorithm.
 var mldsaSignatureAlgorithmDetails []signatureAlgorithmDetail
 
 // signingParamsForMLDSAPublicKey always fails on Go toolchains older than 1.27,
